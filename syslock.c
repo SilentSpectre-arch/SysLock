@@ -1,41 +1,3 @@
-/*
- * syslock — kernel-assisted console lock for Linux and Windows.
- *
- * A userspace program cannot (and must not) lock the CPU, firmware, BIOS
- * or disk: those are OEM firmware features configured outside the OS, and
- * userland code that tries it is bootkit/ransomware territory. What a C
- * program legitimately can do is the same thing vlock(1) and slock(1) do:
- *
- *   POSIX backend (Linux):
- *     terminal : termios — echo off (ECHO/ECHONL/ISIG/IEXTEN cleared),
- *                typed-ahead input flushed (TCSAFLUSH); canonical mode is
- *                kept, so the tty driver still provides line editing
- *                (backspace, Ctrl-U) invisibly.
- *     process  : sigprocmask blocks every catchable signal (SIGINT,
- *                SIGTSTP, SIGHUP, SIGTERM, ...); SIGKILL is unblockable.
- *     kernel   : ioctl(VT_LOCKSWITCH) sets the kernel-global
- *                vt_dont_switch flag; the kernel then silently refuses
- *                all virtual-terminal switching (Ctrl-Alt-Fn) until
- *                VT_UNLOCKSWITCH. Needs CAP_SYS_TTY_CONFIG (root).
- *
- *   Win32 backend (Windows):
- *     terminal : SetConsoleMode — ENABLE_ECHO_INPUT off, line-input mode
- *                kept, so the console host still provides invisible line
- *                editing; ENABLE_PROCESSED_INPUT keeps Ctrl-C as an event
- *                (suppressed below) instead of input.
- *     process  : SetConsoleCtrlHandler suppresses Ctrl-C and Ctrl-Break
- *                (returning TRUE). Closing the window cannot be refused.
- *     session  : with --lockws, LockWorkStation() (the Win+L API) locks
- *                the whole session; the Windows password clears that
- *                layer, then the key clears this one.
- *
- * The unlock key is UNLOCK_KEY ("hello"), entered blind, compared in
- * constant time against a fixed-size padded buffer, kept in mlock()ed /
- * VirtualLock()ed memory and wiped after every attempt.
- *
- * Exit status: 0 = unlocked, 2 = input closed before unlocking / bad usage.
- */
-
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdarg.h>
@@ -72,35 +34,34 @@
 #define KEYBUF_LEN 64
 #define UNLOCK_KEY "hello"
 
-/* Unlock key, NUL-padded to a fixed length for the constant-time compare. */
+
 static const unsigned char KEY[KEYBUF_LEN] = { 'h', 'e', 'l', 'l', 'o' };
 
 static char g_input[KEYBUF_LEN];
-static int  g_overlong;       /* last line exceeded the buffer          */
-static int  g_force_stdin;    /* --stdin                                */
-static int  g_tty_locked;     /* terminal switched to no-echo           */
-static int  g_sig_blocked;    /* break signals / ctrl events suppressed */
+static int  g_overlong;
+static int  g_force_stdin;
+static int  g_tty_locked;
+static int  g_sig_blocked;
 
 #ifdef _WIN32
-static HANDLE g_hin;          /* key source: console or std handle      */
-static HANDLE g_hout;         /* message sink: console or std handle    */
+static HANDLE g_hin;
+static HANDLE g_hout;
 static int    g_in_console;
 static int    g_out_console;
-static int    g_vt_out;       /* ANSI escapes usable on output          */
-static int    g_lockws;       /* --lockws                               */
+static int    g_vt_out;
+static int    g_lockws;
 static DWORD  g_saved_in_mode;
 static DWORD  g_saved_out_mode;
 #else
 static struct termios g_saved;
 static sigset_t       g_oldmask;
-static int g_tty_fd   = -1;   /* guarded terminal, -1 = none            */
+static int g_tty_fd   = -1;
 static int g_in_fd;
 static int g_out_fd;
 static int g_on_vt;
 static int g_vt_locked;
 #endif
 
-/* memset that the optimizer is not allowed to remove. */
 static void wipe(void *p, size_t n)
 {
 	volatile unsigned char *v = (volatile unsigned char *)p;
@@ -109,7 +70,6 @@ static void wipe(void *p, size_t n)
 		*v++ = 0;
 }
 
-/* Fixed-length, early-exit-free comparison against the padded key. */
 static int input_matches(void)
 {
 	unsigned char diff = (unsigned char)(g_overlong != 0);
@@ -146,7 +106,7 @@ static void out(const char *fmt, ...)
 	{
 		ssize_t rc = write(g_out_fd, buf, (size_t)len);
 
-		(void)rc;   /* best effort */
+		(void)rc;
 	}
 #endif
 }
@@ -184,8 +144,7 @@ static void setup_io(void)
 	HANDLE std;
 	DWORD  m = 0;
 
-	/* stdin if it is the console, else CONIN$ (works even when stdin is
-	 * redirected — the /dev/tty equivalent). */
+
 	if (!g_force_stdin) {
 		std = GetStdHandle(STD_INPUT_HANDLE);
 		if (std != NULL && std != INVALID_HANDLE_VALUE &&
@@ -197,7 +156,7 @@ static void setup_io(void)
 			    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
 			    OPEN_EXISTING, 0, NULL);
 		if (g_hin == NULL || g_hin == INVALID_HANDLE_VALUE)
-			g_hin = std;    /* no console: fall back to stdin */
+			g_hin = std;
 	} else {
 		g_hin = GetStdHandle(STD_INPUT_HANDLE);
 	}
@@ -247,7 +206,6 @@ static void lock_memory(void)
 }
 
 #ifdef _WIN32
-/* TRUE = we handled it: CTRL_C_EVENT, CTRL_BREAK_EVENT, ... swallow all. */
 static BOOL WINAPI ctrl_handler(DWORD type)
 {
 	(void)type;
@@ -263,7 +221,7 @@ static void signals_lock(void)
 	sigset_t all;
 
 	sigfillset(&all);
-	sigdelset(&all, SIGKILL);   /* unblockable anyway */
+	sigdelset(&all, SIGKILL);
 	sigdelset(&all, SIGSTOP);
 	if (sigprocmask(SIG_BLOCK, &all, &g_oldmask) == 0)
 		g_sig_blocked = 1;
@@ -275,9 +233,7 @@ static void tty_lock(void)
 #ifdef _WIN32
 	DWORD m;
 
-	/* Hide keystrokes; keep line mode so the console host still does
-	 * invisible line editing (backspace, Ctrl-U). VT input mode is
-	 * mutually exclusive with line input, so clear it too. */
+
 	if (!g_in_console || !GetConsoleMode(g_hin, &m))
 		return;
 	g_saved_in_mode = m;
@@ -287,7 +243,7 @@ static void tty_lock(void)
 		return;
 	g_tty_locked = 1;
 
-	/* ANSI escapes on output (Win10+); degrade to plain text if refused. */
+
 	if (g_out_console && GetConsoleMode(g_hout, &g_saved_out_mode)) {
 		DWORD om = g_saved_out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
 
@@ -308,7 +264,6 @@ static void tty_lock(void)
 }
 
 #ifndef _WIN32
-/* Ask the kernel to refuse VT switching (Ctrl-Alt-Fn); needs root. */
 static void vt_lock(void)
 {
 #ifdef SYSLOCK_HAVE_VT
@@ -324,9 +279,7 @@ static void vt_lock(void)
 #endif
 
 #ifdef _WIN32
-/* Line mode: the console host edits invisibly; we get the line in chunks
- * (it returns at Enter or when our buffer is full), so an overlong paste
- * can never leave stale keystrokes behind. */
+
 static int read_key_console(void)
 {
 	char  buf[256];
@@ -345,7 +298,7 @@ static int read_key_console(void)
 		while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
 			n--;
 
-		if (n >= KEYBUF_LEN) {          /* can never match */
+		if (n >= KEYBUF_LEN) {
 			g_overlong = 1;
 			memcpy(g_input, buf, (size_t)KEYBUF_LEN - 1);
 			g_input[KEYBUF_LEN - 1] = '\0';
@@ -360,7 +313,6 @@ static int read_key_console(void)
 }
 #endif
 
-/* Read one line blind. Returns 1 on a line, 0 if the input died. */
 static int read_key(void)
 {
 	size_t n = 0;
@@ -393,14 +345,14 @@ static int read_key(void)
 		}
 		if (c == '\n' || c == '\r')
 			break;
-		if (c == 0x7f || c == '\b') {          /* backspace */
+		if (c == 0x7f || c == '\b') {
 			if (n > 0)
 				g_input[--n] = '\0';
 			continue;
 		}
-		if (c < 0x20)                          /* other control bytes */
+		if (c < 0x20)
 			continue;
-		if (n + 1 >= KEYBUF_LEN) {             /* can never match */
+		if (n + 1 >= KEYBUF_LEN) {
 			g_overlong = 1;
 			continue;
 		}
@@ -474,7 +426,7 @@ static void do_unlock(void)
 		g_tty_locked = 0;
 	}
 	if (g_vt_out) {
-		out("\033[?25h\033[2J\033[H");   /* still in VT mode here */
+		out("\033[?25h\033[2J\033[H");
 		SetConsoleMode(g_hout, g_saved_out_mode);
 		g_vt_out = 0;
 	}
